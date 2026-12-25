@@ -72,6 +72,14 @@ pub fn run(request: RenderRequest, on_progress: impl Fn(crate::common::RenderPro
     let (vw, vh) = request.params.config.output_resolution()?;
     crate::apple_platform::debug_log(&format!("render: using requested {vw}x{vh}"));
     crate::apple_platform::debug_log(&format!("render: assets={}", request.asset_dir.display()));
+    // iPad 7th Gen has 3 GB; refuse a configuration the OS would kill instead
+    // of failing half-way through a render. macOS keeps its existing behaviour.
+    #[cfg(target_os = "ios")]
+    {
+        let hdr = Transfer::from_config(&request.params.config).is_some();
+        let game = request.params.config.canvas_resolution()?;
+        memory_budget::enforce(&request.params.config, game, (vw, vh), hdr)?;
+    }
     let conf = build_conf(vw, vh);
     let activity = RenderActivity::begin();
     activity.checkpoint(|| check_canceled(&request.request_cancel), || Ok(()))?;
@@ -715,4 +723,160 @@ fn parse_bitrate_bps(raw: &str) -> Option<f64> {
     }
     let num: f64 = num.parse().ok()?;
     (num.is_finite() && num > 0.0 && (num * mult).is_finite()).then_some(num * mult)
+}
+
+/// Peak-memory model for the Apple native pipeline.
+///
+/// Every layer stays alive for the whole render: the app's own multisampled
+/// target, prpr's chart target, the HDR layer targets, the rhythm composite,
+/// the frames handed to the encoder and the chart-driven noise-skin frames.
+/// On a 3 GB iPad the OS kills the app long before the GPU runs out of memory,
+/// so the iOS build refuses a configuration whose estimate exceeds the budget
+/// and says which parameter to lower.
+#[allow(dead_code)]
+mod memory_budget {
+    use crate::render::RenderConfig;
+    use anyhow::{bail, Result};
+
+    /// Deliberate ceiling for a 3 GB device: the WebView, the decoded chart
+    /// audio and the mixed PCM buffers already take a few hundred megabytes.
+    pub const IOS_BUDGET_BYTES: u64 = 768 * 1024 * 1024;
+    /// Apple GPUs top out at 4x MSAA.
+    pub const IOS_MAX_SAMPLES: u32 = 4;
+
+    const SDR_BYTES: u64 = 4;
+    const HDR_BYTES: u64 = 8;
+    const DEPTH_BYTES: u64 = 4;
+    /// GPU frames MetalFrames keeps in flight plus the encoder's pixel pool.
+    const FRAME_BUFFERS: u64 = 6;
+    /// Chart-driven frames the app cannot count before parsing: every RPE noise
+    /// skin allocates a front/back pair per declared target plus a mask, and a
+    /// pair may keep a history frame.
+    const CHART_RESERVE_FRAMES: u64 = 6;
+
+    /// One `MSRenderTarget`: two ping-pong textures plus, above 1x, a
+    /// multisampled colour and depth pair.
+    fn ms_target(pixels: u64, bytes: u64, samples: u64) -> u64 {
+        2 * pixels * bytes
+            + if samples > 1 {
+                pixels * samples * (bytes + DEPTH_BYTES)
+            } else {
+                0
+            }
+    }
+
+    pub fn estimate(config: &RenderConfig, game: (u32, u32), output: (u32, u32), hdr: bool) -> u64 {
+        let samples = u64::from(config.sample_count.max(1));
+        let color = if hdr { HDR_BYTES } else { SDR_BYTES };
+        let game_pixels = u64::from(game.0) * u64::from(game.1);
+        let output_pixels = u64::from(output.0) * u64::from(output.1);
+
+        // The app's target and prpr's chart target.
+        let mut total = 2 * ms_target(game_pixels, color, samples);
+        if hdr {
+            // background, UI, scene, hit and block layers, plus the line layer
+            // that keeps the chart's MSAA.
+            total += 5 * ms_target(game_pixels, HDR_BYTES, 1);
+            total += ms_target(game_pixels, HDR_BYTES, samples);
+            if config.hand_split {
+                total += 2 * ms_target(game_pixels, HDR_BYTES, 1);
+            }
+        }
+        total += CHART_RESERVE_FRAMES * game_pixels * color;
+        if config.rhythm_analysis {
+            // Rhythm composite strip and output targets.
+            total += 4 * output_pixels * color;
+        }
+        total += FRAME_BUFFERS * output_pixels * color;
+        if hdr {
+            // P010 staging buffer read back on the CPU.
+            total += 3 * output_pixels;
+        }
+        total
+    }
+
+    pub fn enforce(
+        config: &RenderConfig,
+        game: (u32, u32),
+        output: (u32, u32),
+        hdr: bool,
+    ) -> Result<()> {
+        if config.sample_count > IOS_MAX_SAMPLES {
+            crate::apple_platform::debug_log(&format!(
+                "render: rejected sample_count={} (iOS maximum is {IOS_MAX_SAMPLES}x)",
+                config.sample_count
+            ));
+            bail!(
+                "iOS cannot render with {}-x MSAA; lower the sample count to {IOS_MAX_SAMPLES} or less",
+                config.sample_count
+            );
+        }
+        let estimate = estimate(config, game, output, hdr);
+        let game_pixels = u64::from(game.0) * u64::from(game.1);
+        let mib = |bytes: u64| bytes as f64 / (1024. * 1024.);
+        crate::apple_platform::debug_log(&format!(
+            "render: memory estimate {:.0} MiB (budget {:.0} MiB) for {}x{} canvas, {}x{} output, {}x MSAA, hdr={hdr}, rhythm={}",
+            mib(estimate),
+            mib(IOS_BUDGET_BYTES),
+            game.0,
+            game.1,
+            output.0,
+            output.1,
+            config.sample_count,
+            config.rhythm_analysis,
+        ));
+        if estimate > IOS_BUDGET_BYTES {
+            let safe_pixels = IOS_BUDGET_BYTES.saturating_mul(game_pixels) / estimate.max(1);
+            bail!(
+                "this render needs about {:.0} MiB of render memory, over the {:.0} MiB iOS limit \
+                 ({}x{} canvas, {}x MSAA, HDR {}, rhythm analysis {}); lower the resolution to about \
+                 {} megapixels or less, reduce MSAA, or turn off HDR or rhythm analysis",
+                mib(estimate),
+                mib(IOS_BUDGET_BYTES),
+                game.0,
+                game.1,
+                config.sample_count,
+                if hdr { "on" } else { "off" },
+                if config.rhythm_analysis { "on" } else { "off" },
+                safe_pixels as f64 / 1e6,
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn config(samples: u32, rhythm: bool, hand_split: bool) -> RenderConfig {
+            let mut config = RenderConfig::default();
+            config.sample_count = samples;
+            config.rhythm_analysis = rhythm;
+            config.hand_split = hand_split;
+            config
+        }
+
+        #[test]
+        fn small_sdr_render_fits_the_budget() {
+            assert!(enforce(&config(1, false, false), (320, 180), (320, 180), false).is_ok());
+        }
+
+        #[test]
+        fn eight_k_multisampled_render_is_refused() {
+            assert!(enforce(&config(4, false, false), (7680, 4320), (7680, 4320), false).is_err());
+        }
+
+        #[test]
+        fn sample_count_above_the_device_maximum_is_refused() {
+            assert!(enforce(&config(8, false, false), (320, 180), (320, 180), false).is_err());
+        }
+
+        #[test]
+        fn hdr_and_rhythm_cost_more_than_plain_sdr() {
+            let sdr = estimate(&config(4, false, false), (1920, 1080), (1920, 1080), false);
+            let hdr = estimate(&config(4, false, false), (1920, 1080), (1920, 1080), true);
+            let rhythm = estimate(&config(4, true, false), (1920, 1080), (1920, 1080), false);
+            assert!(hdr > sdr && rhythm > sdr);
+        }
+    }
 }
