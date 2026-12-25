@@ -198,7 +198,9 @@ jobs:
 
   ios:
     name: ios-unsigned-ipa
-    runs-on: macos-latest
+    # macos-26-arm64 (macos-latest) has been out of capacity; macos-15 is the
+    # other arm64 image and still provides the Apple-host Metal/FFmpeg tools.
+    runs-on: macos-15
     timeout-minutes: 120
     env:
       PRPR_AVC_LIBS: ${{ github.workspace }}/prpr-lib/prpr-avc/static-lib
