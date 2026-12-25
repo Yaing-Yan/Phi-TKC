@@ -67,6 +67,35 @@ fn render(
     apple_render::run(request, |_| {}).expect("the Apple renderer finished");
 }
 
+/// Render one fixture on its own thread, exactly like the app: every render
+/// runs on a fresh `native-render` thread. Reusing one thread would carry
+/// prpr's thread-local GPU caches (the block-effect textures, material
+/// handles, HDR scratch target) across miniquad's per-render Metal context
+/// swap; the second render then indexes a texture the new context never
+/// created.
+#[allow(clippy::too_many_arguments)]
+fn render_on_fresh_thread(
+    chart: &Path, assets: &Path, output: &Path, fps: u32, samples: u32,
+    particle: bool, disable_effect: bool, block_area_ui: bool, dim: Option<f32>,
+) {
+    let chart = chart.to_path_buf();
+    let assets = assets.to_path_buf();
+    let output = output.to_path_buf();
+    std::thread::Builder::new()
+        .name("apple-shader-fixture".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("build a tokio runtime");
+            let _guard = runtime.enter();
+            render(&runtime, &chart, &assets, &output, fps, samples, particle, disable_effect, block_area_ui, dim);
+        })
+        .expect("spawn the fixture render thread")
+        .join()
+        .expect("the fixture render thread panicked");
+}
+
 #[test]
 fn apple_metal_block_shader_fixtures() {
     let chart = PathBuf::from(std::env::var("PHI_TKC_APPLE_SHADER_CHART").expect("PHI_TKC_APPLE_SHADER_CHART"));
@@ -78,20 +107,14 @@ fn apple_metal_block_shader_fixtures() {
     let out = PathBuf::from(std::env::var("PHI_TKC_APPLE_SHADER_OUT").expect("PHI_TKC_APPLE_SHADER_OUT"));
     std::fs::create_dir_all(&out).expect("create the output directory");
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("build a tokio runtime");
-    let _guard = runtime.enter();
-
     // The same three cases scripts/check-block-shaders.py renders on the desktop.
-    render(&runtime, &chart, &assets, &out.join("test-0.mp4"), 15, 1, false, false, false, None);
-    render(&runtime, &chart, &assets, &out.join("test-1.mp4"), 15, 4, false, false, true, None);
-    render(&runtime, &chart, &assets, &out.join("test-2.mp4"), 15, 4, false, true, false, None);
+    render_on_fresh_thread(&chart, &assets, &out.join("test-0.mp4"), 15, 1, false, false, false, None);
+    render_on_fresh_thread(&chart, &assets, &out.join("test-1.mp4"), 15, 4, false, false, true, None);
+    render_on_fresh_thread(&chart, &assets, &out.join("test-2.mp4"), 15, 4, false, true, false, None);
     // Off-centre hit placement: particles must land on the chart viewport.
-    render(&runtime, &hit_chart, &assets, &out.join("hit-off.mp4"), 30, 4, false, false, true, Some(0.95));
-    render(&runtime, &hit_chart, &assets, &out.join("hit-on.mp4"), 30, 4, true, false, true, Some(0.95));
+    render_on_fresh_thread(&hit_chart, &assets, &out.join("hit-off.mp4"), 30, 4, false, false, true, Some(0.95));
+    render_on_fresh_thread(&hit_chart, &assets, &out.join("hit-on.mp4"), 30, 4, true, false, true, Some(0.95));
     // 噪域 derives its uv from gl_FragCoord, so the Metal conversion has to
     // keep GLSL's bottom-left origin or every noise skin renders mirrored.
-    render(&runtime, &fragcoord_chart, &assets, &out.join("fragcoord.mp4"), 15, 1, false, false, false, None);
+    render_on_fresh_thread(&fragcoord_chart, &assets, &out.join("fragcoord.mp4"), 15, 1, false, false, false, None);
 }

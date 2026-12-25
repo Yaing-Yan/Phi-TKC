@@ -232,8 +232,13 @@ final class ChartPickerPlugin: Plugin, UIDocumentPickerDelegate {
                 return
             }
             self.pending = invoke
+            // Self-signed/sideloaded apps on iPadOS 26 never deliver
+            // didPickDocumentsAt for an open-in-place (asCopy: false) picker:
+            // tapping a file or "Open" does nothing. Import mode (asCopy: true)
+            // hands the app a local copy and fires the delegate normally; the
+            // document is copied into the app cache below in any case.
             let picker = UIDocumentPickerViewController(
-                forOpeningContentTypes: contentTypes, asCopy: false)
+                forOpeningContentTypes: contentTypes, asCopy: true)
             picker.delegate = self
             picker.allowsMultipleSelection = false
             picker.modalPresentationStyle = .fullScreen
