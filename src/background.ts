@@ -42,9 +42,11 @@ async function dataUrl(bytes: Uint8Array): Promise<string> {
 
 function managedFile(path: string): string | null {
   const name = path.split(/[\\/]/).pop() ?? '';
-  // Legacy app-owned absolute paths contain our bundle ID, even if an iOS
-  // update changed the container prefix. A same-named user file is external.
-  const owned = path === name || path.replace(/\\/g, '/').includes('/com.cnmdbook.phi.tkc/');
+  // Legacy app-owned absolute paths contain one of our bundle IDs, even if an
+  // iOS update changed the container prefix. The iOS build ships its own
+  // identifier (src-tauri/tauri.ios.conf.json), so both containers are ours.
+  // A same-named user file is external.
+  const owned = path === name || /\/(?:com\.cnmdbook\.phi\.tkc|com\.yaingyan\.phitkc)\//.test(path.replace(/\\/g, '/'));
   return owned && managedName.test(name) ? name : null;
 }
 

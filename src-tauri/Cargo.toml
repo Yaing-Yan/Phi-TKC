@@ -41,7 +41,9 @@ anyhow = { version = "1.0.70", features = ["backtrace"] }
 #macroquad = { path = "D:/Github/prpr-macroquad", default-features = false}
 macroquad = { git = "https://github.com/CMDBookDevelope/prpr-macroquad", default-features = false }
 miniquad = { git = "https://github.com/CMDBookDevelope/prpr-miniquad", features = ["log-bridge"] }
-prpr = { git = "https://github.com/CMDBookDevelope/Phi-TKC-render-lib", package = "prpr", branch = "render-lib" }
+# The chart-shader / block-area fixes only exist on this fork branch: the upstream
+# render-lib branch does not contain bd611b38, so the lock file cannot resolve there.
+prpr = { git = "https://github.com/Yaing-Yan/Phi-TKC-render-lib", package = "prpr", branch = "fix/block-area-shader-output" }
 
 # prpr = { path = "../../phira/prpr" }
 

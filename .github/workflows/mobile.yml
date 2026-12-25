@@ -19,6 +19,9 @@ on:
     branches:
       - main
       - merge/phi-tk-upstream
+      # iOS port branches only need the iOS package; a manual dispatch would
+      # additionally run the Android job and publish a release.
+      - ios/**
 
 permissions:
   contents: read
@@ -26,6 +29,9 @@ permissions:
 jobs:
   android:
     name: android-universal-apk
+    # The iOS port branches change no Android input, and forks do not carry the
+    # release signing secrets, so keep those pushes to the iOS job alone.
+    if: ${{ !startsWith(github.ref_name, 'ios/') }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -196,8 +202,11 @@ jobs:
     timeout-minutes: 120
     env:
       PRPR_AVC_LIBS: ${{ github.workspace }}/prpr-lib/prpr-avc/static-lib
-      # Same reason as desktop.yml: glslang needs std::filesystem (iOS 13+).
-      IPHONEOS_DEPLOYMENT_TARGET: "14.0"
+      # Same reason as desktop.yml: shaderc/glslang needs std::filesystem. Keep it
+      # equal to the app minimum that tauri.ios.conf.json declares through
+      # bundle.iOS.minimumSystemVersion (the key @tauri-apps/cli 2.11.4 maps to
+      # IPHONEOS_DEPLOYMENT_TARGET and to ios-project.yml's deploymentTarget).
+      IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -229,11 +238,33 @@ jobs:
           workspaces: './src-tauri -> target'
 
       - name: Fetch prpr-avc static FFmpeg libs
+        # The pinned renderer revision (bd611b38) only exists on this fork branch;
+        # the upstream render-lib branch cannot resolve src-tauri/Cargo.lock.
         run: |
           git clone --depth 1 --filter=blob:none --sparse \
-            --branch render-lib \
-            https://github.com/CMDBookDevelope/Phi-TKC-render-lib.git prpr-lib
+            --branch fix/block-area-shader-output \
+            https://github.com/Yaing-Yan/Phi-TKC-render-lib.git prpr-lib
           git -C prpr-lib sparse-checkout set prpr-avc/static-lib/aarch64-apple-ios
+
+      - name: Verify the fetched renderer matches the locked revision
+        run: |
+          set -euo pipefail
+          pinned=$(python3 - <<'PY'
+          import pathlib, re
+          text = pathlib.Path('src-tauri/Cargo.lock').read_text()
+          match = re.search(
+              r'source = "git\+https://github\.com/Yaing-Yan/Phi-TKC-render-lib'
+              r'\?branch=fix/block-area-shader-output#([0-9a-f]{40})"', text)
+          assert match, 'Cargo.lock no longer pins the fork render-lib branch'
+          print(match.group(1))
+          PY
+          )
+          head=$(git -C prpr-lib rev-parse HEAD)
+          if [ "$pinned" != "$head" ]; then
+            echo "::error::prpr-lib HEAD $head differs from the locked revision $pinned"
+            exit 1
+          fi
+          ls -l prpr-lib/prpr-avc/static-lib/aarch64-apple-ios
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -280,12 +311,88 @@ jobs:
                   print('Actual IPA has linked PhotoKit, album permission, and iPhone ProMotion opt-in')
           PY
 
+      - name: Verify generated Xcode project linkage settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          project=$(ls -d src-tauri/gen/apple/*.xcodeproj)
+          grep -q 'ENABLE_BITCODE = NO' "$project/project.pbxproj"
+          grep -q -- '-lbz2 -liconv -lz' "$project/project.pbxproj"
+          echo "Bitcode disabled and FFmpeg archive system libraries linked"
+
+      - name: Verify iOS 17 minimum, arm64-only slice and unsigned payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, pathlib, plistlib, subprocess, tempfile, zipfile
+          packages = glob.glob('src-tauri/gen/apple/build/arm64/*.ipa')
+          assert packages, 'No linked iOS application was produced'
+          orientations = {
+              'UIInterfaceOrientationPortrait',
+              'UIInterfaceOrientationPortraitUpsideDown',
+              'UIInterfaceOrientationLandscapeLeft',
+              'UIInterfaceOrientationLandscapeRight',
+          }
+          for package in packages:
+              with zipfile.ZipFile(package) as archive:
+                  names = archive.namelist()
+                  apps = sorted({
+                      name.split('/')[1] for name in names
+                      if name.startswith('Payload/') and len(name.split('/')) > 2
+                      and name.split('/')[1].endswith('.app')
+                  })
+                  assert len(apps) == 1, f'Expected one Payload application, found {apps}'
+                  app = f'Payload/{apps[0]}'
+                  info = plistlib.loads(archive.read(f'{app}/Info.plist'))
+                  assert info.get('MinimumOSVersion') == '17.0', info.get('MinimumOSVersion')
+                  assert info.get('CFBundleIdentifier') == 'com.yaingyan.phitkc', info.get('CFBundleIdentifier')
+                  for key in (
+                      'NSPhotoLibraryAddUsageDescription',
+                      'NSLocalNetworkUsageDescription',
+                      'NSAppTransportSecurity',
+                      'UIFileSharingEnabled',
+                      'LSSupportsOpeningDocumentsInPlace',
+                      'CADisableMinimumFrameDurationOnPhone',
+                      'UIRequiredDeviceCapabilities',
+                  ):
+                      assert key in info, f'Missing Info.plist key {key}'
+                  assert info['UIFileSharingEnabled'] is True
+                  assert info['LSSupportsOpeningDocumentsInPlace'] is True
+                  assert info['CADisableMinimumFrameDurationOnPhone'] is True
+                  capabilities = info['UIRequiredDeviceCapabilities']
+                  assert 'arm64' in capabilities and 'metal' in capabilities, capabilities
+                  assert set(info.get('UISupportedInterfaceOrientations~ipad', [])) == orientations
+                  assert not any(name.startswith(f'{app}/_CodeSignature/') for name in names), \
+                      'Payload carries a code signature'
+                  assert f'{app}/embedded.mobileprovision' not in names, \
+                      'Payload embeds a provisioning profile'
+                  with tempfile.TemporaryDirectory() as folder:
+                      binary = pathlib.Path(folder) / info['CFBundleExecutable']
+                      binary.write_bytes(archive.read(f"{app}/{info['CFBundleExecutable']}"))
+                      architectures = subprocess.check_output(['lipo', '-info', str(binary)], text=True)
+                      assert 'arm64' in architectures and 'x86_64' not in architectures, architectures
+                      build = subprocess.check_output(['vtool', '-show-build', str(binary)], text=True)
+                      assert 'minos 17.0' in build, build
+                      signature = subprocess.run(['codesign', '-dv', str(binary)],
+                                                 capture_output=True, text=True)
+                      assert signature.returncode != 0, 'Binary carries a code signature'
+              print(f'{package}: MinimumOSVersion 17.0, arm64 only, unsigned, Info.plist contract satisfied')
+          PY
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ios-ipa
           path: src-tauri/gen/apple/build/arm64/*.ipa
           if-no-files-found: error
+
+      - name: Verify BA gameplay input and touch lifecycle on the locked renderer
+        # Same regression desktop.yml runs on Linux, executed here on an Apple
+        # host so the pinned fork revision is proven on the iOS build platform.
+        # It runs after the upload so a regression failure still leaves the
+        # packaged IPA inspectable instead of discarding the whole run.
+        run: python3 scripts/check-ba-gameplay.py
 
   release:
     name: Publish GitHub release
